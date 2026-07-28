@@ -2,10 +2,16 @@
 
 Считаются три разные величины, потому что "точность" тут неоднозначна:
   * coverage  -- доля платежей, где ответ модели прошёл проверки кодом;
-  * accuracy_on_accepted -- точность среди принятых ответов (что реально попадёт в 1С);
-  * accuracy_overall     -- доля правильных от всего набора (непринятые = неверные).
+  * accuracy_on_accepted -- точность среди принятых ответов (что попадёт в 1С);
+  * accuracy_overall     -- доля правильных среди тех, где модель ответила.
 
-Размер выборки печатается всегда: маленькая выборка -- маленький вывод.
+Строки, где модель не ответила по инфраструктурной причине (429 квота, 503
+перегрузка), исключаются из знаменателя и показываются отдельно: перегрузка
+сервера не должна засчитываться модели ни как ошибка, ни как успех.
+
+Замер накопительный. Бесплатный тариф отдаёт ограниченное число запросов в
+сутки, поэтому результат пишется в файл (--out), а следующий запуск с тем же
+файлом (--resume) переспрашивает только те строки, на которые ответа ещё нет.
 """
 
 from __future__ import annotations
@@ -41,6 +47,14 @@ def _payment(row: dict[str, Any]) -> Payment:
     )
 
 
+def _load_previous(path: Optional[Path]) -> dict[str, dict[str, Any]]:
+    """Ответы прошлых запусков: назначение платежа -> результат."""
+    if not path or not path.exists():
+        return {}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return {a["purpose"]: a for a in data.get("answers", [])}
+
+
 def evaluate(
     gold_path: Path,
     ruleset: RuleSet,
@@ -48,6 +62,7 @@ def evaluate(
     classifier: Optional[Classifier] = None,
     limit: Optional[int] = None,
     pause: float = 4.0,
+    resume_from: Optional[Path] = None,
 ) -> dict[str, Any]:
     rows = [
         json.loads(line)
@@ -56,61 +71,61 @@ def evaluate(
     ]
     if limit:
         rows = rows[:limit]
-    classifier = classifier or GeminiClassifier(threshold=ruleset.llm_accept)
 
-    accepted = correct_accepted = correct_overall = 0
-    errors: list[dict[str, Any]] = []
+    known = _load_previous(resume_from)
+    pending = [r for r in rows if r["purpose"] not in known]
+    if pending:
+        classifier = classifier or GeminiClassifier(threshold=ruleset.llm_accept)
+
+    answers: list[dict[str, Any]] = []
     api_errors: list[dict[str, Any]] = []
-    for index, row in enumerate(rows):
-        if index and pause:
+
+    for row in rows:
+        if row["purpose"] in known:
+            answers.append(known[row["purpose"]])
+            continue
+        if answers and pause:
             time.sleep(pause)  # бесплатный тариф ограничен запросами в минуту
         payment = _payment(row)
-        result = classifier.classify(payment, ruleset.cashflow_items)
+        result = classifier.classify(payment, ruleset.cashflow_items)  # type: ignore[union-attr]
         expected = row["expected_item"]
         if not result.accepted and result.reason.startswith("ошибка вызова модели"):
-            # Модель не ответила по инфраструктурной причине (квота, 503).
-            # Это НЕ ошибка классификации: такие строки исключаются из знаменателя,
-            # иначе перегрузка сервера засчитывается модели как промах.
             api_errors.append({
-                "purpose": payment.purpose, "expected": expected,
+                "purpose": payment.purpose,
+                "expected": expected,
                 "reason": result.reason.split(". {")[0],
             })
             continue
-        if result.accepted:
-            accepted += 1
-            if result.item == expected:
-                correct_accepted += 1
-                correct_overall += 1
-            else:
-                errors.append({
-                    "purpose": payment.purpose, "expected": expected,
-                    "got": result.item, "confidence": result.confidence,
-                    "kind": "wrong_item",
-                })
-        else:
-            errors.append({
-                "purpose": payment.purpose, "expected": expected,
-                "got": result.item, "confidence": result.confidence,
-                "kind": "rejected", "reason": result.reason,
-            })
+        answers.append({
+            "purpose": payment.purpose,
+            "expected": expected,
+            "got": result.item,
+            "accepted": result.accepted,
+            "correct": bool(result.accepted and result.item == expected),
+            "confidence": result.confidence,
+            "reason": result.reason,
+            "model": getattr(classifier, "model_used", None),
+        })
 
-    n = len(rows)
-    answered = n - len(api_errors)  # строки, по которым модель реально ответила
+    answered = len(answers)
+    accepted = sum(1 for a in answers if a["accepted"])
+    correct = sum(1 for a in answers if a["correct"])
     return {
-        "sample_size": n,
+        "sample_size": len(rows),
         "answered": answered,
         "not_asked_api_errors": len(api_errors),
         "gold_file": str(gold_path),
         "coverage": round(accepted / answered, 4) if answered else 0.0,
-        "accuracy_on_accepted": round(correct_accepted / accepted, 4) if accepted else 0.0,
-        "accuracy_overall": round(correct_overall / answered, 4) if answered else 0.0,
+        "accuracy_on_accepted": round(correct / accepted, 4) if accepted else 0.0,
+        "accuracy_overall": round(correct / answered, 4) if answered else 0.0,
         "accepted": accepted,
-        "correct": correct_accepted,
-        "errors": errors,
+        "correct": correct,
+        "errors": [a for a in answers if not a["correct"]],
         "api_errors": api_errors,
-        "model": getattr(classifier, "model_used", None) or getattr(classifier, "model", "n/a"),
+        "answers": answers,
         "note": (
             "данные синтетические; эталонные метки проставлены вручную; "
-            "строки с ошибкой вызова модели исключены из знаменателя и показаны отдельно"
+            "строки с ошибкой вызова модели исключены из знаменателя; "
+            "замер накопительный между запусками"
         ),
     }

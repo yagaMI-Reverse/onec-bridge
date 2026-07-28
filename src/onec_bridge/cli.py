@@ -119,8 +119,21 @@ def cmd_eval_llm(args: argparse.Namespace) -> int:
     from .eval_llm import evaluate
 
     ruleset = RuleSet.load(Path(args.rules or ROOT / "config" / "rules.yml"))
-    report = evaluate(Path(args.gold), ruleset, limit=args.limit, pause=args.sleep)
-    print(json.dumps(report, ensure_ascii=False, indent=2))
+    out = Path(args.out) if args.out else ROOT / "eval" / "results.json"
+    report = evaluate(
+        Path(args.gold), ruleset, limit=args.limit, pause=args.sleep,
+        resume_from=out if args.resume else None,
+    )
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    summary = {k: v for k, v in report.items() if k not in ("answers", "errors", "api_errors")}
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    print(f"\nполный отчёт: {out}")
+    if report["errors"]:
+        print("\nневерные ответы:")
+        for item in report["errors"]:
+            print(f"  «{item['purpose'][:60]}…» ожидалось {item['expected']!r}, "
+                  f"получено {item['got']!r} ({item['reason']})")
     return 0
 
 
@@ -159,6 +172,9 @@ def build_parser() -> argparse.ArgumentParser:
     e.add_argument("--limit", type=int)
     e.add_argument("--sleep", type=float, default=4.0,
                    help="пауза между запросами, сек (бесплатный тариф ограничен по RPM)")
+    e.add_argument("--out", help="файл отчёта (по умолчанию eval/results.json)")
+    e.add_argument("--resume", action="store_true",
+                   help="переспрашивать только строки, на которые ответа ещё нет")
     e.set_defaults(func=cmd_eval_llm)
     return parser
 
