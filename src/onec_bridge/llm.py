@@ -101,7 +101,9 @@ PROMPT = """Ты помогаешь бухгалтеру разнести бан
 # Каскад моделей: первая -- основная, остальные подхватывают, когда основная
 # отвечает 503 (перегрузка) или 429 (квота). Имена зафиксированы, а не "latest":
 # замер точности должен быть воспроизводимым.
-DEFAULT_MODELS = ["gemini-3.5-flash", "gemini-3.6-flash", "gemini-2.0-flash"]
+DEFAULT_MODELS = ["gemini-3.5-flash", "gemini-3.6-flash", "gemini-flash-latest"]
+# gemini-2.0-flash из каскада убран намеренно: на бесплатном тарифе у него
+# квота 0 запросов, то есть он всегда отвечает 429 и только зашумляет отчёт.
 _RETRYABLE = ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "overloaded")
 _NEXT_MODEL = ("404", "NOT_FOUND", "PERMISSION_DENIED")
 
