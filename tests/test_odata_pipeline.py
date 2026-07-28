@@ -97,6 +97,17 @@ def test_filter_by_operation_key_really_filters(statement, repo, ruleset, state)
     assert len(set(numbers)) == len(numbers)
 
 
+def test_filter_spaces_are_encoded_as_percent20(repo):
+    """Пробел в $filter должен уходить как %20, а не как '+'.
+
+    Живая 1С на '+' отвечает 500 «Операция не разрешена в предложении ГДЕ»
+    (а на булевых условиях молча возвращает пустоту). requests кодирует пробел
+    плюсом, поэтому клиент собирает query сам -- тест сторожит это поведение.
+    """
+    rows = repo.client.select("Catalog_Контрагенты", filter="DeletionMark eq false")
+    assert rows, "фильтр с пробелами вернул пусто -- проверь кодирование query"
+
+
 def test_no_payment_is_lost(statement, repo, ruleset):
     result = run(statement, repo, ruleset, today=TODAY)
     counts = result.counts

@@ -22,6 +22,7 @@ import time
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any, Optional
+from urllib.parse import quote, urlencode
 from xml.etree import ElementTree
 
 import requests
@@ -99,16 +100,20 @@ class OneCODataClient:
         self.retries = retries
         self.backoff = backoff
         self.session = session or requests.Session()
-        # Basic-заголовок собираем сами: requests кодирует логин/пароль в latin-1
-        # и падает на пользователе "Администратор" -- а в 1С такие как раз обычны.
-        credentials = base64.b64encode(f"{username}:{password}".encode("utf-8")).decode("ascii")
         self.session.headers.update(
-            {
-                "Authorization": f"Basic {credentials}",
-                "Accept": "application/json",
-                "Content-Type": "application/json; charset=utf-8",
-            }
+            {"Accept": "application/json", "Content-Type": "application/json; charset=utf-8"}
         )
+        # Пустой логин = анонимный доступ. В базе без списка пользователей 1С
+        # пускает без аутентификации, а присланный Basic с несуществующим
+        # пользователем она отвергает -- 401 приходит именно на "лишний" заголовок.
+        if username:
+            # Basic-заголовок собираем сами: requests кодирует логин/пароль в
+            # latin-1 и падает на пользователе "Администратор" -- а в 1С такие
+            # как раз обычны.
+            credentials = base64.b64encode(
+                f"{username}:{password}".encode("utf-8")
+            ).decode("ascii")
+            self.session.headers["Authorization"] = f"Basic {credentials}"
         self.request_count = 0
 
     # ------------------------------------------------------------------ core
@@ -117,6 +122,15 @@ class OneCODataClient:
         url = f"{self.base_url}/{path.lstrip('/')}"
         params = dict(params or {})
         params.setdefault("$format", "json")
+        # Query собираем сами и кодируем пробелы как %20. requests кодирует их
+        # как '+', а 1С внутри $filter '+' пробелом НЕ считает: строковые условия
+        # падают с 500 "Операция не разрешена в предложении ГДЕ", а булевы
+        # молча дают пустой результат -- худший вид ошибки.
+        query = urlencode(
+            {k: v for k, v in params.items() if v is not None}, quote_via=quote, safe="$,"
+        )
+        if query:
+            url = f"{url}?{query}"
         body = (
             json.dumps(json_body, ensure_ascii=False).encode("utf-8")
             if json_body is not None
@@ -127,7 +141,7 @@ class OneCODataClient:
             self.request_count += 1
             try:
                 response = self.session.request(
-                    method, url, params=params, data=body, timeout=self.timeout
+                    method, url, data=body, timeout=self.timeout
                 )
             except requests.RequestException as exc:  # сеть/таймаут -- повторяем
                 last_exc = exc

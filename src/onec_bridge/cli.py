@@ -31,10 +31,15 @@ DEFAULT_URL = "http://127.0.0.1:8099/onec_bridge/odata/standard.odata"
 
 
 def _repo(args: argparse.Namespace) -> BridgeRepository:
+    # Пустой логин -- намеренно допустимое значение (анонимный доступ к базе без
+    # списка пользователей), поэтому `or` тут нельзя: он подменил бы "" дефолтом,
+    # слой послал бы Basic с несуществующим пользователем и получил 401.
+    user = args.user if args.user is not None else os.environ.get("ONEC_USER", "")
+    password = (
+        args.password if args.password is not None else os.environ.get("ONEC_PASSWORD", "")
+    )
     client = OneCODataClient(
-        args.url or os.environ.get("ONEC_ODATA_URL", DEFAULT_URL),
-        args.user or os.environ.get("ONEC_USER", "bridge"),
-        args.password or os.environ.get("ONEC_PASSWORD", "bridge"),
+        args.url or os.environ.get("ONEC_ODATA_URL", DEFAULT_URL), user, password
     )
     return BridgeRepository(client)
 

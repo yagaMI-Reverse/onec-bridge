@@ -160,6 +160,11 @@ async def select(entity_set: str, request: Request) -> Response:
         return _error(404, f"Не найден набор сущностей {entity_set}")
     rows = list(STORE[entity_set])
     params = request.query_params
+    # Живая 1С не считает '+' пробелом внутри $filter: строковые условия падают
+    # с 500, булевы молча возвращают пустоту. Мок воспроизводит это, иначе тесты
+    # пропустят возврат к стандартному кодированию query в requests.
+    if "+" in (request.scope.get("query_string", b"").decode("latin-1")):
+        return _error(500, '{(3, 1)}: Операция не разрешена в предложении "ГДЕ"')
     if (flt := params.get("$filter")):
         rows = _apply_filter(rows, flt)
     if (orderby := params.get("$orderby")):
