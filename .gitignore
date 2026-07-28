@@ -7,3 +7,6 @@ venv/
 runs/
 data/synthetic/
 *.log
+
+*.env
+!.env.example

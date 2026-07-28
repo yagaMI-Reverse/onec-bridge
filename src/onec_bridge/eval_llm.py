@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import json
+import time
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Optional
@@ -46,6 +47,7 @@ def evaluate(
     *,
     classifier: Optional[Classifier] = None,
     limit: Optional[int] = None,
+    pause: float = 4.0,
 ) -> dict[str, Any]:
     rows = [
         json.loads(line)
@@ -58,10 +60,22 @@ def evaluate(
 
     accepted = correct_accepted = correct_overall = 0
     errors: list[dict[str, Any]] = []
-    for row in rows:
+    api_errors: list[dict[str, Any]] = []
+    for index, row in enumerate(rows):
+        if index and pause:
+            time.sleep(pause)  # бесплатный тариф ограничен запросами в минуту
         payment = _payment(row)
         result = classifier.classify(payment, ruleset.cashflow_items)
         expected = row["expected_item"]
+        if not result.accepted and result.reason.startswith("ошибка вызова модели"):
+            # Модель не ответила по инфраструктурной причине (квота, 503).
+            # Это НЕ ошибка классификации: такие строки исключаются из знаменателя,
+            # иначе перегрузка сервера засчитывается модели как промах.
+            api_errors.append({
+                "purpose": payment.purpose, "expected": expected,
+                "reason": result.reason.split(". {")[0],
+            })
+            continue
         if result.accepted:
             accepted += 1
             if result.item == expected:
@@ -81,15 +95,22 @@ def evaluate(
             })
 
     n = len(rows)
+    answered = n - len(api_errors)  # строки, по которым модель реально ответила
     return {
         "sample_size": n,
+        "answered": answered,
+        "not_asked_api_errors": len(api_errors),
         "gold_file": str(gold_path),
-        "coverage": round(accepted / n, 4) if n else 0.0,
+        "coverage": round(accepted / answered, 4) if answered else 0.0,
         "accuracy_on_accepted": round(correct_accepted / accepted, 4) if accepted else 0.0,
-        "accuracy_overall": round(correct_overall / n, 4) if n else 0.0,
+        "accuracy_overall": round(correct_overall / answered, 4) if answered else 0.0,
         "accepted": accepted,
         "correct": correct_accepted,
         "errors": errors,
-        "model": getattr(classifier, "model", "n/a"),
-        "note": "данные синтетические; эталонные метки проставлены вручную",
+        "api_errors": api_errors,
+        "model": getattr(classifier, "model_used", None) or getattr(classifier, "model", "n/a"),
+        "note": (
+            "данные синтетические; эталонные метки проставлены вручную; "
+            "строки с ошибкой вызова модели исключены из знаменателя и показаны отдельно"
+        ),
     }

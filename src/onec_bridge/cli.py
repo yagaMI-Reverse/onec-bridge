@@ -114,7 +114,7 @@ def cmd_eval_llm(args: argparse.Namespace) -> int:
     from .eval_llm import evaluate
 
     ruleset = RuleSet.load(Path(args.rules or ROOT / "config" / "rules.yml"))
-    report = evaluate(Path(args.gold), ruleset, limit=args.limit)
+    report = evaluate(Path(args.gold), ruleset, limit=args.limit, pause=args.sleep)
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0
 
@@ -152,6 +152,8 @@ def build_parser() -> argparse.ArgumentParser:
     e.add_argument("gold")
     e.add_argument("--rules")
     e.add_argument("--limit", type=int)
+    e.add_argument("--sleep", type=float, default=4.0,
+                   help="пауза между запросами, сек (бесплатный тариф ограничен по RPM)")
     e.set_defaults(func=cmd_eval_llm)
     return parser
 

@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Protocol
@@ -97,11 +98,19 @@ PROMPT = """Ты помогаешь бухгалтеру разнести бан
 """
 
 
+# Каскад моделей: первая -- основная, остальные подхватывают, когда основная
+# отвечает 503 (перегрузка) или 429 (квота). Имена зафиксированы, а не "latest":
+# замер точности должен быть воспроизводимым.
+DEFAULT_MODELS = ["gemini-3.5-flash", "gemini-3.6-flash", "gemini-2.0-flash"]
+_RETRYABLE = ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "overloaded")
+_NEXT_MODEL = ("404", "NOT_FOUND", "PERMISSION_DENIED")
+
+
 class GeminiClassifier:
     """Классификатор на Gemini. Ключ берётся из окружения, в репозиторий не кладётся."""
 
     def __init__(self, model: Optional[str] = None, api_key: Optional[str] = None,
-                 threshold: float = 0.75) -> None:
+                 threshold: float = 0.75, retries: int = 3, backoff: float = 2.0) -> None:
         from google import genai  # импорт внутри: без ключа модуль не нужен
 
         key = api_key or _read_api_key()
@@ -110,9 +119,43 @@ class GeminiClassifier:
                 "нет GEMINI_API_KEY: положите ключ в переменную окружения или в .env"
             )
         self.client = genai.Client(api_key=key)
-        self.model = model or os.environ.get("ONEC_BRIDGE_LLM_MODEL", "gemini-2.5-flash")
+        env_models = os.environ.get("ONEC_BRIDGE_LLM_MODEL")
+        if model:
+            self.models = [model]
+        elif env_models:
+            self.models = [m.strip() for m in env_models.split(",") if m.strip()]
+        else:
+            self.models = list(DEFAULT_MODELS)
+        self.model = self.models[0]
         self.threshold = threshold
+        self.retries = retries
+        self.backoff = backoff
         self.calls = 0
+        self.model_used: Optional[str] = None
+
+    def _generate(self, prompt: str) -> str:
+        """Один ответ модели с ретраями и переходом на следующую модель каскада."""
+        last_error = "нет доступных моделей"
+        for model_name in self.models:
+            for attempt in range(1, self.retries + 1):
+                try:
+                    response = self.client.models.generate_content(
+                        model=model_name,
+                        contents=prompt,
+                        config={"response_mime_type": "application/json", "temperature": 0.0},
+                    )
+                    self.model_used = model_name
+                    return (response.text or "").strip()
+                except Exception as exc:
+                    last_error = f"{model_name}: {exc}"
+                    text = str(exc)
+                    if any(marker in text for marker in _NEXT_MODEL):
+                        break  # модель недоступна для этого ключа -- берём следующую
+                    if any(marker in text for marker in _RETRYABLE) and attempt < self.retries:
+                        time.sleep(self.backoff * attempt)
+                        continue
+                    break
+        raise RuntimeError(last_error)
 
     def classify(self, payment: Payment, allowed_items: list[str]) -> Classification:
         prompt = PROMPT.format(
@@ -123,13 +166,9 @@ class GeminiClassifier:
             items="\n".join(f"- {i}" for i in allowed_items),
         )
         self.calls += 1
+        raw = ""
         try:
-            response = self.client.models.generate_content(
-                model=self.model,
-                contents=prompt,
-                config={"response_mime_type": "application/json", "temperature": 0.0},
-            )
-            raw = (response.text or "").strip()
+            raw = self._generate(prompt)
             data = json.loads(raw)
         except json.JSONDecodeError:
             return Classification(None, 0.0, "", False, "модель вернула не JSON", raw)
@@ -148,11 +187,27 @@ class DisabledClassifier:
 
 
 def _read_api_key() -> Optional[str]:
+    """Ключ: окружение -> .env рядом с проектом -> .env на пару уровней выше.
+
+    Подъём вверх нужен, потому что общий .env часто лежит не в репозитории,
+    а в родительском каталоге с проектами -- и дублировать секрет по репозиториям
+    хуже, чем поискать его на уровень выше.
+    """
     if key := os.environ.get("GEMINI_API_KEY"):
         return key
-    for candidate in (Path.cwd() / ".env", Path(__file__).resolve().parents[2] / ".env"):
-        if candidate.exists():
-            for line in candidate.read_text(encoding="utf-8").splitlines():
+    roots = [Path.cwd(), Path(__file__).resolve().parents[2]]
+    seen: set[Path] = set()
+    for root in roots:
+        for candidate in [root, *root.parents[:2]]:
+            env_file = candidate / ".env"
+            if env_file in seen or not env_file.exists():
+                seen.add(env_file)
+                continue
+            seen.add(env_file)
+            # utf-8-sig: PowerShell (Set-Content -Encoding UTF8) пишет BOM, и без
+            # этого первая строка файла начинается с невидимого ﻿, из-за чего
+            # имя переменной не совпадает ни с чем.
+            for line in env_file.read_text(encoding="utf-8-sig").splitlines():
                 if line.strip().startswith("GEMINI_API_KEY="):
                     return line.split("=", 1)[1].strip().strip('"').strip("'")
     return None
